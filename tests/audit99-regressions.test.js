@@ -397,9 +397,22 @@ test('R99-12 · 接线：卡片登记 / 容器与按钮 / 两条 API / 路由挂
   assert(api.indexOf("'/api/integrity'") >= 0, 'api.js 必须提供 GET /api/integrity');
   assert(api.indexOf("'/api/integrity/run'") >= 0, 'api.js 必须提供 POST /api/integrity/run');
 
-  // 两条路由都要挂 requireAdmin（数量断言，避免"只给一条挂了"）
-  const guarded = route.match(/router\.(get|post)\('\/integrity[^']*',\s*requireAdmin/g) || [];
-  assertEqual(guarded.length, 2, 'GET 与 POST 都必须挂 requireAdmin');
+  /**
+   * 每条 `/integrity*` 路由都要挂 requireAdmin。
+   *
+   * R99 原本写的是「刚好 2 条」（GET + POST run），R103 加了 `PUT /integrity/notify`
+   * 却没人回来改这个数字（它只数 get|post，于是把 PUT 悄悄漏掉了），R113 再加
+   * `POST /integrity/notify/test` 时它才被动变红 —— 这正说明**硬编码条数**这种
+   * 判据的寿命很短。改成「路由总数 == 挂 requireAdmin 的总数」，新增一条时不必
+   * 回来改数字，而漏挂一条会当场变红。
+   */
+  const allIntegrity = route.match(/router\.(get|post|put|delete)\('\/integrity[^']*'/g) || [];
+  const guarded = route.match(/router\.(get|post|put|delete)\('\/integrity[^']*',\s*requireAdmin/g) || [];
+  assert(allIntegrity.length >= 4,
+    `应至少有 4 条 /integrity 路由（实际 ${allIntegrity.length}）—— 少于 4 说明解析口径已失效，`
+    + '须修本判据，而不是让它静默失去覆盖');
+  assertEqual(guarded.length, allIntegrity.length,
+    `每条 /integrity 路由都必须挂 requireAdmin（共 ${allIntegrity.length} 条，其中 ${guarded.length} 条挂了）`);
 
   // 渲染：锁定 / 损坏要分开说，异常与"没查清"也要分开说
   assert(js.indexOf('meta-corrupt') >= 0 && js.indexOf('locked') >= 0,

@@ -13219,7 +13219,9 @@ const CASES = [
       // 去掉冷却 ⇒ 同一批异常每 6 小时一封，一周后收件地址进垃圾箱（新异常也一起丢）。
       name: 'R103-03a · 去掉同一批异常的冷却（每轮都发一模一样的信）',
       file: 'server/integrity-notify.js',
-      anchor: '    if (sameBatch && lastSentAt && (now - lastSentAt) < COOLDOWN_MS) {',
+      // R113 把这段判定收进 `runChannel()`（两条渠道共用同一份判据），状态从闭包变量
+      // 变成参数 `s` —— anchor 随之重锚；语义不变：**同一批 + 冷却期内 ⇒ 不发**。
+      anchor: '  if (sameBatch && s.lastSentAt && (now - s.lastSentAt) < COOLDOWN_MS) {',
       replacement: '    if (false) {',
       testFile: 'audit103-regressions.test.js',
       minFail: 1,
@@ -13228,7 +13230,7 @@ const CASES = [
       // 去掉失败退避 ⇒ SMTP 挂着时每轮都去连一次，巡检被 15 秒超时拖长。
       name: 'R103-04a · 去掉发信失败后的退避（SMTP 挂掉时每轮重连）',
       file: 'server/integrity-notify.js',
-      anchor: '    if (lastFailAt && (now - lastFailAt) < FAIL_COOLDOWN_MS) {',
+      anchor: '  if (s.lastFailAt && (now - s.lastFailAt) < FAIL_COOLDOWN_MS) {',
       replacement: '    if (false) {',
       testFile: 'audit103-regressions.test.js',
       minFail: 1,
@@ -13706,6 +13708,133 @@ const CASES = [
       anchor: "    res.setHeader('Cache-Control', 'private, max-age=300');\n    res.redirect(302, url);",
       replacement: "    res.setHeader('Cache-Control', 'private, max-age=7200');\n    res.redirect(302, url);",
       testFile: 'list-cache.test.js',
+      minFail: 1,
+    },
+    /* ---------------------------------------------------------------- *
+     * R113 · 巡检通知的第二条渠道：Webhook
+     *
+     * 这一轮最贵的一类错误是「组合起来才漏」：每条渠道单看都对，但共用一份
+     * 冷却状态、或者 Webhook 顺手借了 SMTP 那道闸 —— 前者让失败那一路的告警
+     * 永远补不上，后者让「没配发信服务器」的实例（最需要 Webhook 的那批）
+     * 依旧收不到任何东西。故这里的对照都落在**交叉点**上。
+     * ---------------------------------------------------------------- */
+    {
+      // 邮件侧的部分写入把 Webhook 子对象整体替换掉 ⇒ 「改了个邮箱，群通知悄悄失效」。
+      name: 'R113-01a · 只改邮件就把 Webhook 地址清空（改邮箱顺带废掉群通知）',
+      file: 'server/config-store.js',
+      anchor: '          url: w.url !== undefined ? w.url : prev.webhook.url,',
+      replacement: "          url: w.url !== undefined ? w.url : '',",
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 地址里内嵌 user:pass@ ⇒ 凭据会出现在日志 / 报错 / 界面里。
+      name: 'R113-02a · 不再拒绝内嵌凭据的地址（user:pass@ 会跟着报错一起贴进工单）',
+      file: 'server/webhook.js',
+      anchor: '  if (u.username || u.password) {',
+      replacement: '  if (false) {',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 企业微信的 text 上限是 2048 **字节**：放宽之后超长正文被对端整条拒收，
+      // 而报错只说「内容超长」，看不出是本系统的错。
+      name: 'R113-03a · 企业微信正文上限放宽到 20000 字节（超长被对端整条拒收）',
+      file: 'server/webhook.js',
+      anchor: '    limit: 2048, // 官方：text.content 最长 2048 字节',
+      replacement: '    limit: 20000, // 官方：text.content 最长 2048 字节',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 只看状态码：三家机器人参数错误时照样回 200 ⇒ 「地址填错」被记成「已通知」，
+      // 而管理员永远等不到那条消息。
+      name: 'R113-04a · 只按 HTTP 状态码判成功（200 + errcode≠0 被记成「已通知」）',
+      file: 'server/webhook.js',
+      anchor: '  if (typeof raw === \'number\' && raw !== 0) {',
+      replacement: '  if (false) {',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 两条渠道共用一份内存态 ⇒ 先成功的那条把签名推进掉，失败那条永远补不上。
+      name: 'R113-05a · 两条渠道共用一份冷却/签名状态（失败那一路的告警被永久吃掉）',
+      file: 'server/integrity-notify.js',
+      anchor: 'const state = { email: newChannelState(), webhook: newChannelState() };',
+      replacement: 'const state = (() => { const one = newChannelState(); return { email: one, webhook: one }; })();',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 让 Webhook 也去借「SMTP 配好了吗」那道闸：没配发信服务器的实例（正是最需要
+      // Webhook 的那批）依旧收不到任何东西，而界面上一切正常。
+      name: 'R113-06a · Webhook 也受 SMTP 门约束（没配发信服务器的实例收不到任何通知）',
+      file: 'server/integrity-notify.js',
+      anchor: "        blocked: st.webhook.url ? '' : 'no-url',",
+      replacement: "        blocked: st.email.smtpConfigured ? '' : 'smtp-not-configured',",
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 测试推送记了 lastSentAt ⇒ 一次「发送测试」把真实告警的冷却推进掉（下一轮静音）。
+      name: 'R113-07a · 测试推送污染 lastSentAt（点一次测试就把真告警静音一轮）',
+      file: 'server/integrity-notify.js',
+      anchor: '    await webhook.postJson(url, built.payload);\n  } catch (e) {',
+      replacement: '    await webhook.postJson(url, built.payload);\n    state.webhook.lastSentAt = Date.now();\n  } catch (e) {',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 把地址原值回给前端 ⇒ 任何能打开设置页的人都拿走了「往群里发消息」的能力。
+      name: 'R113-08a · 状态接口回传 Webhook 地址原值（凭据交给浏览器）',
+      file: 'server/integrity-notify.js',
+      anchor: '      url: webhook.redactUrl(st.webhook.url),',
+      replacement: '      url: st.webhook.url,',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 日志里写原地址 ⇒ 凭据落进操作日志（会被备份、被截图、被贴进工单）。
+      name: 'R113-09a · 操作日志写 Webhook 原地址（凭据落进日志与备份）',
+      file: 'server/integrity-notify.js',
+      anchor: '        okDetail: (same) => `完整性巡检异常通知已推送至 Webhook（${webhook.redactUrl(st.webhook.url)}，`',
+      replacement: '        okDetail: (same) => `完整性巡检异常通知已推送至 Webhook（${st.webhook.url}，`',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 不再复用 endpoint-guard ⇒ 只剩「http/https」这一层，元数据地址与私网字面量放行。
+      name: 'R113-10a · 地址校验不再复用 endpoint-guard（元数据地址与私网放行）',
+      file: 'server/webhook.js',
+      anchor: '    guard.assertSafeEndpoint(s);',
+      replacement: '    void guard;',
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 把「没查清」也算进异常 ⇒ 一次对象存储抖动换来一条「你的数据被篡改了」。
+      name: 'R113-11a · 把 error/unknown 也算作异常（对象存储抖动就是一次假警报）',
+      file: 'server/integrity-notify.js',
+      anchor: "const BUMP_VERDICTS = ['missing', 'size', 'modified'];",
+      replacement: "const BUMP_VERDICTS = ['missing', 'size', 'modified', 'error', 'unknown'];",
+      testFile: 'integrity-webhook.test.js',
+      minFail: 1,
+    },
+    {
+      // 两道超时都去掉 ⇒ 对端一点点吐字节时永远不超时，巡检的收尾被一次出站请求挂住。
+      name: 'R113-12a · 去掉两道超时（对端拖着不回时永远等下去）',
+      file: 'server/webhook.js',
+      mutations: [
+        {
+          anchor: '    deadline = setTimeout(() => {',
+          replacement: '    deadline = { unref() {} }; if (0) setTimeout(() => {',
+        },
+        {
+          anchor: '    req.setTimeout(timeoutMs, () => {',
+          replacement: '    req.setTimeout(0, () => {',
+        },
+      ],
+      testFile: 'integrity-webhook.test.js',
       minFail: 1,
     },
   ];

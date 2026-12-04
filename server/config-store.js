@@ -539,10 +539,22 @@ function normalizeSmtpInto(cfg) {
 function normalizeIntegrityInto(cfg) {
   const src = (cfg && cfg.integrity && typeof cfg.integrity === 'object') ? cfg.integrity : {};
   const n = (src.notify && typeof src.notify === 'object') ? src.notify : {};
+  /**
+   * R113：Webhook 通道是**并列的第二条渠道**，不是「邮件的替代品」——
+   * 两者各自有开关与地址，可以只开一条、也可以都开。故结构上放在同一个
+   * `notify` 下作子对象，而不是把字段平铺（平铺之后 `enabled` 到底指谁就说不清了）。
+   *
+   * 历史配置没有这一段 ⇒ 补齐为「关闭 + 空地址」，升级后不需要任何迁移动作。
+   */
+  const w = (n.webhook && typeof n.webhook === 'object') ? n.webhook : {};
   cfg.integrity = {
     notify: {
       enabled: n.enabled === true,
       email: typeof n.email === 'string' ? n.email.trim() : '',
+      webhook: {
+        enabled: w.enabled === true,
+        url: typeof w.url === 'string' ? w.url.trim() : '',
+      },
       updatedAt: typeof n.updatedAt === 'string' ? n.updatedAt : '',
     },
   };
@@ -2065,12 +2077,15 @@ function saveSmtp(patch) {
 }
 
 /**
- * 读取完整性巡检的异常通知设置（R103）。
+ * 读取完整性巡检的异常通知设置（R103 / R113）。
  *
- * 返回 `{ enabled, email, updatedAt }`，**永远结构完整**（归一化在
- * `normalizeIntegrityInto()` 里统一做）：磁盘上没有这一段时得到「关闭 + 空地址」。
- * 这三个字段都不是机密，可以原样下发给管理员界面 —— 但它**不是**发信判据，
- * 真正的判据在 `integrity-notify.js`（还要看 SMTP 配没配）。
+ * 返回 `{ enabled, email, webhook: {enabled, url}, updatedAt }`，**永远结构完整**
+ * （归一化在 `normalizeIntegrityInto()` 里统一做）：磁盘上没有这一段时得到
+ * 「邮件关闭 + 空地址、Webhook 关闭 + 空地址」。
+ *
+ * 前四个字段都不是机密，可以原样下发给管理员界面 —— 但 `webhook.url` **是**凭据
+ * （企业微信 `?key=` / 钉钉 `?access_token=` / 飞书路径末段），路由层**不会**把它
+ * 原样回给前端（只给脱敏写法 + `hasUrl`）。这里仍返回原值，因为发信要用它。
  */
 function getIntegrityNotify() {
   const cfg = load();
@@ -2086,20 +2101,30 @@ function getIntegrityNotify() {
  * 会把 `enabled` 一并抹掉（归一化再把它补成 `false`），表现为「填了地址，
  * 开关自己关了」。这里先在旧值上合并，再归一。
  *
- * 地址合法性由调用方（`routes/integrity.js`）用 `limits.parseEmailInput` 判 —— 
- * 本函数只落盘，不做业务校验（与 `normalizeSmtpInto()` 的分工一致）。
+ * 地址合法性由调用方（`routes/integrity.js`）判 —— 邮箱用 `limits.parseEmailInput`、
+ * Webhook 用 `webhook.assertSafeUrl`。本函数只落盘，不做业务校验
+ * （与 `normalizeSmtpInto()` 的分工一致）。
  *
- * @param {{enabled?:boolean,email?:string}} patch 省略的字段保持原值
+ * R113：`webhook` 是**子对象**，合并语义要单独处理 —— 调用方可能只改开关、
+ * 也可能只换地址。`undefined` = 保持不变（含 `webhook` 整个缺省），
+ * **不能**让「只改邮件地址」的写入把已配好的 Webhook 地址清空。
+ *
+ * @param {{enabled?:boolean,email?:string,webhook?:{enabled?:boolean,url?:string}}} patch
  */
 function saveIntegrityNotify(patch) {
   const cfg = requireStore();
   const prev = getIntegrityNotify();
   const p = (patch && typeof patch === 'object') ? patch : {};
+  const w = (p.webhook && typeof p.webhook === 'object') ? p.webhook : {};
   const shadow = {
     integrity: {
       notify: {
         enabled: p.enabled !== undefined ? p.enabled === true : prev.enabled,
         email: p.email !== undefined ? p.email : prev.email,
+        webhook: {
+          enabled: w.enabled !== undefined ? w.enabled === true : prev.webhook.enabled,
+          url: w.url !== undefined ? w.url : prev.webhook.url,
+        },
         updatedAt: new Date().toISOString(),
       },
     },

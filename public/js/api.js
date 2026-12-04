@@ -457,6 +457,9 @@ export const API = {
   // R103：异常通知（开关 + 收件地址）。PUT 而不是 POST —— 整段替换、幂等；
   // 发信是巡检在后台的副作用，不在这个请求里发生。
   integrityNotifySave: (b) => request('PUT', '/api/integrity/notify', b),
+  // R113：Webhook 测试推送。带 `url` 时用它（表单里刚改、还没保存），
+  // 否则用已保存的那个。⚠️ 它会真的向对端发一条消息，故只在点按钮时调用。
+  integrityNotifyTest: (b) => request('POST', '/api/integrity/notify/test', b),
 
   // IP 访问屏蔽
   ipGuard: () => request('GET', '/api/ipguard'),

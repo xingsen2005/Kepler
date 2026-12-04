@@ -200,8 +200,21 @@ function wire() {
     integrityNotifyOn.addEventListener('change', sync);
     sync();
   }
+  // R113：Webhook 渠道同款联动（两条渠道各自有开关）
+  const integrityHookOn = document.getElementById('integrity-notify-webhook-on');
+  const integrityHookUrl = document.getElementById('integrity-notify-webhook-url');
+  if (integrityHookOn && integrityHookUrl) {
+    const sync = () => {
+      integrityHookUrl.disabled = !integrityHookOn.checked;
+      if (integrityHookOn.checked) integrityHookUrl.focus();
+    };
+    integrityHookOn.addEventListener('change', sync);
+    sync();
+  }
   const integrityNotifySave = document.getElementById('btn-integrity-notify-save');
   if (integrityNotifySave) integrityNotifySave.onclick = () => saveIntegrityNotify();
+  const integrityNotifyTest = document.getElementById('btn-integrity-notify-test');
+  if (integrityNotifyTest) integrityNotifyTest.onclick = () => testIntegrityWebhook();
   // 关于卡片：检查更新（**所有登录用户**可见 —— 关于卡片不属 ADMIN_ONLY_CARDS）
   const btnUpdate = document.getElementById('btn-check-update');
   if (btnUpdate) btnUpdate.onclick = checkUpdate;
@@ -2360,19 +2373,23 @@ async function runIntegrity() {
 }
 
 /**
- * 渲染「异常通知」这一小块（R103）。
+ * 渲染「异常通知」这两小块（R103 邮件 / R113 Webhook）。
  *
  * 与巡检结果**分开渲染**：通知是投递状态，它失败不代表云端有问题。
- * 三种「发不出去」的原因必须分别说清楚，否则管理员只能看到「没收到信」：
+ * 每种「发不出去」的原因必须分别说清楚，否则管理员只能看到「没收到信 / 群里没动静」：
  *   ① 开关没开；② 地址没填；③ SMTP 没配（这一条最容易被漏 —— 两张卡片是分开配的）。
+ *
+ * ⚠️ Webhook 地址**不回填到输入框**：它是凭据（`?key=` / `?access_token=`），
+ * 一旦回填就等于「任何能打开这个页面的人都能复制走它」，还会留在 DOM 与截图里。
+ * 因此输入框永远从空开始，`placeholder` 显示脱敏后的已存地址，**留空 = 不修改**。
  */
 function renderIntegrityNotify(n) {
+  const v = n || {};
   const on = document.getElementById('integrity-notify-on');
   const email = document.getElementById('integrity-notify-email');
   const stateEl = document.getElementById('integrity-notify-state');
   const hintEl = document.getElementById('integrity-notify-hint');
   if (!on || !email || !stateEl) return;
-  const v = n || {};
   on.checked = Boolean(v.enabled);
   email.value = v.email || '';
   email.disabled = !on.checked;
@@ -2393,17 +2410,58 @@ function renderIntegrityNotify(n) {
   stateEl.style.color = (v.lastError || (v.enabled && !v.smtpConfigured))
     ? 'var(--warn-fg, #92400e)' : '';
   if (hintEl) hintEl.style.opacity = v.enabled ? '' : '0.72';
+
+  renderIntegrityWebhook(v.webhook);
+}
+
+/** 渲染 Webhook 那一段（R113）：目标只显示脱敏写法，错误原样带出 */
+function renderIntegrityWebhook(w) {
+  const v = w || {};
+  const on = document.getElementById('integrity-notify-webhook-on');
+  const url = document.getElementById('integrity-notify-webhook-url');
+  const stateEl = document.getElementById('integrity-notify-webhook-state');
+  const hintEl = document.getElementById('integrity-notify-webhook-hint');
+  if (!on || !url || !stateEl) return;
+  on.checked = Boolean(v.enabled);
+  // 不把原地址写回输入框（见函数头）；留空即为「不修改」
+  url.value = '';
+  url.placeholder = v.hasUrl
+    ? `已保存：${v.url}（留空表示不修改）`
+    : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…';
+  url.disabled = !on.checked;
+
+  const bits = [];
+  if (v.enabled && !v.hasUrl) bits.push('尚未填写 Webhook 地址');
+  if (v.lastError) {
+    bits.push(`上次推送失败：${v.lastError}`);
+  } else if (v.lastSentAt) {
+    bits.push(`上次推送：${fmtTime(v.lastSentAt)}`);
+  } else if (v.enabled) {
+    bits.push(v.hasUrl ? '尚未推送过' : '未填写地址');
+  } else {
+    bits.push(v.hasUrl ? '未开启' : '未配置');
+  }
+  stateEl.textContent = bits.join('｜');
+  stateEl.style.color = v.lastError ? 'var(--warn-fg, #92400e)' : '';
+  if (hintEl) hintEl.style.opacity = v.enabled ? '' : '0.72';
 }
 
 /**
- * 保存通知设置（R103）。
+ * 保存通知设置（R103 / R113）。
  *
- * 前端只做「开关打开就必须填地址」这一条当场校验 —— 地址的合法性一律由服务端判
- * （`limits.parseEmailInput`，那是唯一实现点，浏览器里再写一份必然分叉）。
+ * 前端只做「开关打开就必须有地址」这一条当场校验 —— 地址的合法性一律由服务端判
+ * （`limits.parseEmailInput` / `webhook.assertSafeUrl` 是唯一实现点，浏览器里再写
+ * 一份必然分叉）。
+ *
+ * ⚠️ `webhookUrl` **只在输入框非空时才放进请求体**：空串在服务端的语义是
+ * 「明确清空」，而「没改地址就点保存」是最常见的操作 —— 两者混在一个字段里，
+ * 用户会在毫无提示的情况下把已配好的地址删掉。
  */
 async function saveIntegrityNotify() {
   const on = document.getElementById('integrity-notify-on');
   const email = document.getElementById('integrity-notify-email');
+  const hookOn = document.getElementById('integrity-notify-webhook-on');
+  const hookUrl = document.getElementById('integrity-notify-webhook-url');
   const btn = document.getElementById('btn-integrity-notify-save');
   const stateEl = document.getElementById('integrity-notify-state');
   if (!on || !email) return;
@@ -2414,9 +2472,22 @@ async function saveIntegrityNotify() {
     email.focus();
     return;
   }
+  const payload = { enabled, email: value };
+  if (hookOn) {
+    payload.webhookEnabled = Boolean(hookOn.checked);
+    const hookValue = hookUrl ? hookUrl.value.trim() : '';
+    const hasSaved = Boolean(integrityState && integrityState.notify
+      && integrityState.notify.webhook && integrityState.notify.webhook.hasUrl);
+    if (payload.webhookEnabled && !hookValue && !hasSaved) {
+      toast('已勾选「推送到群机器人」，请填写 Webhook 地址', { type: 'error' });
+      if (hookUrl) hookUrl.focus();
+      return;
+    }
+    if (hookValue) payload.webhookUrl = hookValue;
+  }
   if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
   try {
-    const r = await API.integrityNotifySave({ enabled, email: value });
+    const r = await API.integrityNotifySave(payload);
     if (integrityState) integrityState.notify = r.notify;
     renderIntegrityNotify(r.notify);
     if (r.warning) toast(r.warning, { type: 'warn' });
@@ -2426,6 +2497,42 @@ async function saveIntegrityNotify() {
     toast('保存失败：' + (e.message || '未知错误'), { type: 'error' });
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '保存通知设置'; }
+  }
+}
+
+/**
+ * 发一条 Webhook 测试（R113）。
+ *
+ * 这是唯一能在浏览器里验证「地址到底通不通」的入口 —— 真实告警的失败全发生在
+ * 服务端出站请求里（DNS / TLS / 对端 200 却 errcode≠0），页面上一片安静。
+ *
+ * 输入框里刚改、还没保存的地址会**随请求带上**（与 `POST /smtp/test` 同款语义）：
+ * 先验证、再保存，免得把错的写进配置。
+ */
+async function testIntegrityWebhook() {
+  const hookUrl = document.getElementById('integrity-notify-webhook-url');
+  const btn = document.getElementById('btn-integrity-notify-test');
+  const stateEl = document.getElementById('integrity-notify-webhook-state');
+  const typed = hookUrl ? hookUrl.value.trim() : '';
+  const hasSaved = Boolean(integrityState && integrityState.notify
+    && integrityState.notify.webhook && integrityState.notify.webhook.hasUrl);
+  if (!typed && !hasSaved) {
+    toast('请先填写 Webhook 地址', { type: 'error' });
+    if (hookUrl) hookUrl.focus();
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
+  try {
+    const r = await API.integrityNotifyTest(typed ? { url: typed } : {});
+    const target = (r && r.target) || '';
+    if (stateEl) stateEl.textContent = `测试推送成功${target ? '：' + target : ''}`;
+    toast(`测试消息已推送${target ? '至 ' + target : ''}，请到群里确认`, { type: 'success' });
+  } catch (e) {
+    const msg = e.message || '未知错误';
+    if (stateEl) stateEl.textContent = '测试推送失败：' + msg;
+    toast('测试推送失败：' + msg, { type: 'error' });
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '发送测试（Webhook）'; }
   }
 }
 

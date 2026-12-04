@@ -34,6 +34,10 @@ const { requireAdmin, apiHandler } = require('./_shared');
 const { badRequest } = require('../s3');
 const { parseEmailInput } = require('../limits');
 const integrity = require('../integrity');
+// R113：Webhook 地址的校验在 `webhook.js`（与 `endpoint-guard` 一起构成唯一实现点），
+// 「测试推送」在 `integrity-notify.js`（与巡检拿同一个模块实例，故不会另造一份内存态）。
+const webhook = require('../webhook');
+const notify = require('../integrity-notify');
 
 const router = express.Router();
 
@@ -59,22 +63,30 @@ router.post('/integrity/run', requireAdmin, apiHandler(async (req, res) => {
 }));
 
 /**
- * 保存异常通知设置（仅管理员，R103）。
+ * 保存异常通知设置（仅管理员，R103 / R113）。
  *
  * ## 为什么是 PUT 而不是 POST
  *
- * 这是**幂等的整段替换**：同一份 `{enabled, email}` 提交几次结果都一样，
- * 而发信是它的副作用（由巡逻在后台触发，不在这个请求里发生）。用 POST 会让人
- * 以为「点一次多发一封」。
+ * 这是**幂等的整段替换**：同一份入参提交几次结果都一样，而投递是它的副作用
+ * （由巡检在后台触发，不在这个请求里发生）。用 POST 会让人以为「点一次多发一封」。
  *
- * ## 三道校验，顺序有讲究
+ * ## 两条渠道的入参形状
+ *
+ * 邮件沿用 R103 的平铺布尔（`enabled` / `email`）；Webhook 用 `webhookEnabled` /
+ * `webhookUrl`，且**缺省即不改动** —— 这条很关键：旧调用（或只改邮件的那次提交）
+ * 不会把已配好的 Webhook 地址清空。Webhook 地址**不回传原值**（它是凭据，见
+ * `webhook.js` 文件头），故前端拿不到「已保存的地址」，只能靠「留空 = 不改」操作。
+ *
+ * ## 校验顺序有讲究
  *
  * ① `enabled` 按**真值**归一（`'false'` 这种字符串不能当 true，否则前端少发一个
  *    布尔就会自己打开通知）；
  * ② 地址**无论开关是否打开都要校验**（只要给了非空值）—— 否则「先填错、以后再开」
  *    这条路径会把一个坏地址静默存下来，等到真出异常那天才发现发不出去；
  * ③ 打开开关却**没填地址** ⇒ 直接 400，不做「先存着」的宽容：那等于让管理员以为
- *    通知已生效，而实际上一封都不会发。
+ *    通知已生效，而实际一条都不会发；
+ * ④ 判据用的是「**保存之后**的状态」（旧值 + 本次改动），不是本次入参 —— 否则
+ *    「只改开关、地址还在磁盘上」这种完全正常的调用会被第③条误杀。
  *
  * ## 保存成功但发不出去时**不报错**
  *
@@ -95,12 +107,56 @@ router.put('/integrity/notify', requireAdmin, apiHandler(async (req, res) => {
   }
   if (enabled && !email) throw badRequest('已开启异常通知，请填写接收通知的邮箱地址');
 
-  configStore.saveIntegrityNotify({ enabled, email });
+  /** Webhook：`undefined` = 本次不动它；空串 = 明确清空 */
+  const webhookEnabled = b.webhookEnabled === undefined ? undefined : b.webhookEnabled === true;
+  let webhookUrl;
+  if (b.webhookUrl !== undefined) {
+    const wRaw = b.webhookUrl == null ? '' : String(b.webhookUrl);
+    webhookUrl = wRaw.trim() ? webhook.assertSafeUrl(wRaw) : '';
+  }
+
+  const cur = configStore.getIntegrityNotify();
+  const finalWebhookEnabled = webhookEnabled === undefined ? cur.webhook.enabled : webhookEnabled;
+  const finalWebhookUrl = webhookUrl === undefined ? cur.webhook.url : webhookUrl;
+  if (finalWebhookEnabled && !finalWebhookUrl) {
+    throw badRequest('已开启 Webhook 通知，请填写接收地址（企业微信 / 钉钉 / 飞书 / Slack 的群机器人地址均可）');
+  }
+
+  configStore.saveIntegrityNotify({ enabled, email, webhook: { enabled: webhookEnabled, url: webhookUrl } });
   const n = integrity.state().notify;
+  /**
+   * 只提示「最可能挡住投递」的那一条。
+   *
+   * 两条都关着不算问题，不提示（否则每次保存都弹一句，久了就没人看）。
+   * Webhook 没地址的情形已由上面 400 拦掉，不会走到这里。
+   */
   const warning = (enabled && !n.smtpConfigured)
-    ? '通知已开启，但「发信设置（SMTP）」还没配置好，暂时发不出去 —— 请先在系统设置里填好发信服务器。'
+    ? '邮件通知已开启，但「发信设置（SMTP）」还没配置好，暂时发不出去 —— 请先在系统设置里填好发信服务器。'
     : '';
   res.json({ ok: true, notify: n, warning });
+}));
+
+/**
+ * 发一条 **Webhook 测试**（仅管理员，R113）。
+ *
+ * 为什么需要它：Webhook 地址填错时的症状是「群里什么都没有」，而这条链路的失败点
+ * 全在服务端的出站请求里（DNS / TLS / 对端 200 却 `errcode`≠0 / 超时），管理员在
+ * 浏览器里**看不到任何线索**。这与「发信设置」那张卡片的 `POST /smtp/test`
+ * 是同一个理由 —— 复用它那套「可带未保存字段、不受开关限制」的语义。
+ *
+ * 三点刻意的不同（与真实告警相比）：
+ *   - 不受 `enabled` 限制：要求「先开启才能验证」等于把验证窗口关掉；
+ *   - 不碰冷却 / 签名 / `lastSentAt`：一次测试不该让下一轮真实告警被静音；
+ *   - 正文明确写着「这不是告警」，免得群里的人以为云端出事了。
+ *
+ * 请求体可带 `url`（表单里刚改、还没保存的地址）；不带则用已保存的那个。
+ * 失败走 `502`（而不是 200 + `ok:false`）：前端据此走错误提示，与「保存成功
+ * 但暂时发不出去」那种 warning 语义区分开。
+ */
+router.post('/integrity/notify/test', requireAdmin, apiHandler(async (req, res) => {
+  const b = (req.body && typeof req.body === 'object') ? req.body : {};
+  const r = await notify.sendTest({ url: b.url == null ? '' : String(b.url) });
+  res.json(Object.assign({ ok: true }, r));
 }));
 
 module.exports = router;
